@@ -1,51 +1,38 @@
-"""Thin async client for the Supervisor REST API — used to locate the EBO add-on and read the
+"""Thin async client for the Supervisor API — used to locate the EBO add-on and read the
 data-API endpoint (internal hostname + token) so the integration can reach it, all without MQTT.
 
-Only reachable on Home Assistant OS / Supervised (``is_hassio`` is True); we talk to the documented
-Supervisor REST API at http://supervisor with the SUPERVISOR_TOKEN the core process is given.
+Uses Home Assistant's official Supervisor client (aiohasupervisor via Unix socket) instead of
+the deprecated SUPERVISOR_TOKEN-over-TCP calls.
 """
 
 from __future__ import annotations
 
-import os
+import logging
 
-import async_timeout
+from aiohasupervisor.exceptions import SupervisorError
 
+from homeassistant.components.hassio import get_supervisor_client
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import ADDON_SLUG_SUFFIX, API_PORT, CONF_API_TOKEN
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class AddonError(Exception):
     """A Supervisor API call failed (or the add-on isn't installed)."""
 
 
-def _headers() -> dict[str, str]:
-    token = os.environ.get("SUPERVISOR_TOKEN", "")
-    return {"Authorization": f"Bearer {token}"}
-
-
-async def _get(hass: HomeAssistant, path: str) -> dict:
-    session = async_get_clientsession(hass)
-    try:
-        async with async_timeout.timeout(30):
-            async with session.get("http://supervisor" + path, headers=_headers()) as r:
-                body = await r.json()
-    except Exception as err:  # noqa: BLE001
-        raise AddonError(f"Supervisor GET {path} failed: {err}") from err
-    if body.get("result") != "ok":
-        raise AddonError(body.get("message") or f"Supervisor GET {path} error")
-    return body.get("data") or {}
-
-
 async def async_find_slug(hass: HomeAssistant) -> str | None:
     """Return the slug of the installed EBO add-on, or None if it isn't installed."""
-    data = await _get(hass, "/addons")
-    for addon in data.get("addons", []):
-        slug = addon.get("slug", "")
-        if slug.endswith(ADDON_SLUG_SUFFIX):
-            return slug
+    client = get_supervisor_client(hass)
+    try:
+        addons = await client.addons.list()
+    except SupervisorError as err:
+        raise AddonError(f"Supervisor addons.list failed: {err}") from err
+    for addon in addons:
+        if addon.slug.endswith(ADDON_SLUG_SUFFIX):
+            return addon.slug
     return None
 
 
@@ -58,9 +45,13 @@ async def async_get_endpoint(hass: HomeAssistant) -> tuple[str, str] | None:
     slug = await async_find_slug(hass)
     if not slug:
         return None
-    info = await _get(hass, f"/addons/{slug}/info")
-    host = info.get("hostname")
-    token = (info.get("options") or {}).get(CONF_API_TOKEN)
+    client = get_supervisor_client(hass)
+    try:
+        info = await client.addons.addon_info(slug)
+    except SupervisorError as err:
+        raise AddonError(f"Supervisor addon_info({slug}) failed: {err}") from err
+    host = info.hostname
+    token = (info.options or {}).get(CONF_API_TOKEN)
     if not host or not token:
         return None
     return (f"http://{host}:{API_PORT}", token)
